@@ -46,7 +46,9 @@ export async function exportBackup() {
   const sales = await db.allSales();
   const assets = await db.allAssets();
   const parts = [`{"app":"kakusapo","version":${BACKUP_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},`];
-  parts.push(`"settings":${JSON.stringify(settings)},"sales":${JSON.stringify(sales)},"assets":${JSON.stringify(assets)},"receipts":${JSON.stringify(receipts)},"images":{`);
+  // AIのAPIキーはバックアップに入れない（ファイルを人に渡しても使われないように）
+  const safeSettings = settings.ai ? { ...settings, ai: { ...settings.ai, key: '' } } : settings;
+  parts.push(`"settings":${JSON.stringify(safeSettings)},"sales":${JSON.stringify(sales)},"assets":${JSON.stringify(assets)},"receipts":${JSON.stringify(receipts)},"images":{`);
   let first = true;
   for (const r of receipts) {
     if (!r.imageId) continue;

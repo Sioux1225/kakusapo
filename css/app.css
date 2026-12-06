@@ -525,3 +525,18 @@ button.link-row:first-child { border-top: none; }
 .btn-text svg { vertical-align: -3px; margin-right: 4px; }
 .tr-copy.icon-only { min-width: 44px; width: 44px; padding: 0; justify-content: center; flex: none; }
 .tr-row .memo-input { flex: none; }
+
+/* v0.7 AIで読み取る */
+.toggle-row { display: flex; align-items: center; gap: 12px; padding-bottom: 8px; }
+.toggle-row .grow { display: flex; flex-direction: column; gap: 2px; font-size: 15px; }
+.toggle-row input[type="checkbox"], .item-row input[type="checkbox"] { width: 24px; height: 24px; accent-color: var(--orange); flex: none; }
+.ok-text { display: flex; align-items: center; gap: 4px; color: var(--ink); font-weight: 600; }
+.item-list { padding: 0; }
+.item-row { display: flex; align-items: center; gap: 12px; padding: 12px 16px; min-height: 48px; font-size: 15px; }
+.item-row + .item-row { border-top: 1px solid var(--line-soft); }
+.item-row .grow { min-width: 0; overflow-wrap: anywhere; }
+.item-row input:not(:checked) ~ span { color: var(--sub); text-decoration: line-through; }
+.item-amount { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.item-sum { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); background: var(--orange-tint); border-radius: 0 0 var(--radius) var(--radius); font-size: 14px; }
+.item-sum b { font-size: 18px; }
+.row-end .muted.small { font-size: 11px; }

@@ -3,7 +3,8 @@
 import { db, requestPersist, newId } from './db.js';
 import { extract, isValidInvoiceNo } from './extract.js';
 import { CATEGORIES, CATEGORY_MAP, categoryName, suggestCategory, vendorKey, deductibilityWarning } from './categories.js';
-import { expenseItems, expandReceipt, splitsValid } from './expenses.js';
+import { expenseItems, expandReceipt, splitsValid, splitsFromItems, privateAmount, PRIVATE } from './expenses.js';
+import { aiReady, readReceiptWithAi, AI_MODELS, DEFAULT_MODEL } from './ai.js';
 import { recognize, warmUp, loadImage, resize, prepareForOcr, toJpeg } from './ocr.js';
 import { exportBackup, importBackup, exportCsv, PAY_LABEL, TAX_LABEL } from './backup.js';
 import { yen, num, h, todayISO, parseISO, longDate, ym, businessAmount } from './format.js';
@@ -13,7 +14,7 @@ import { createPhase4 } from './phase4.js';
 import { createCtax } from './ctax-view.js';
 import { createExtras } from './extras.js';
 
-export const APP_VERSION = '0.6.2';
+export const APP_VERSION = '0.7.0';
 
 const state = {
   receipts: [],
@@ -131,6 +132,7 @@ function receiptRow(r, showDay = false) {
     </div>
     <div class="row-end">
       <span class="row-amount">${yen(r.amount)}</span>
+      ${privateAmount(r) ? `<span class="muted small">うち私用 ${yen(privateAmount(r))}</span>` : ''}
       ${r.status !== 'confirmed' ? '<span class="badge warn">未確認</span>' : ''}
     </div>
   </a>`;
@@ -331,22 +333,50 @@ function warningBox(d) {
 function splitEditor(d) {
   const splits = d.splits || [];
   if (!splits.length) {
-    return `<button type="button" class="btn-text" data-action="split-start">${svg('<path d="M6 3v6a3 3 0 0 0 3 3h6a3 3 0 0 1 3 3v6M6 21v-6"/>', 16, 2)}科目ごとに分ける（車検など）</button>`;
+    return `<button type="button" class="btn-text" data-action="split-start">${svg('<path d="M6 3v6a3 3 0 0 0 3 3h6a3 3 0 0 1 3 3v6M6 21v-6"/>', 16, 2)}科目ごとに分ける・私物の分を除く</button>`;
   }
   const sum = splits.reduce((t, x) => t + (Number(x.amount) || 0), 0);
   const rest = (Number(d.amount) || 0) - sum;
   return `<div class="card split-box">
     <div class="card-title">科目ごとに分ける</div>
     ${splits.map((x, i) => `<div class="split-row">
-      <select data-split-cat="${i}" aria-label="${i + 1}行目の科目">${CATEGORIES.map((c) => `<option value="${c.id}"${x.category === c.id ? ' selected' : ''}>${h(c.name)}</option>`).join('')}</select>
+      <select data-split-cat="${i}" aria-label="${i + 1}行目の科目"><option value="${PRIVATE}"${x.category === PRIVATE ? ' selected' : ''}>経費にしない（私用）</option>${CATEGORIES.map((c) => `<option value="${c.id}"${x.category === c.id ? ' selected' : ''}>${h(c.name)}</option>`).join('')}</select>
       <span class="yen-input small"><input type="text" inputmode="numeric" data-split-amount="${i}" value="${x.amount ? num(x.amount) : ''}" placeholder="0" aria-label="${i + 1}行目の金額"><span>円</span></span>
       <button type="button" class="icon-btn plain" data-action="split-remove" data-value="${i}" aria-label="${i + 1}行目を削除">${svg(ICON.close, 16, 2)}</button>
     </div>`).join('')}
     <div class="row-between"><button type="button" class="btn-small ghost" data-action="split-add">＋ 行を追加</button>
       <span class="${rest === 0 ? 'muted' : 'warn-text'} small">${rest === 0 ? '合計が一致しています' : rest > 0 ? `あと ${yen(rest)}` : `${yen(-rest)} 多いです`}</span></div>
-    <p class="muted small">例：車検なら「租税公課（重量税・印紙）」「損害保険料（自賠責）」「修繕費（整備代）」。仕事で使った割合は全部の行に同じ割合を使います。</p>
+    <p class="muted small">例：車検なら「租税公課（重量税・印紙）」「損害保険料（自賠責）」「修繕費（整備代）」。私物が混ざったレシートは、私物の分を「経費にしない（私用）」の行にしてください。仕事で使った割合は全部の行に同じ割合を使います。</p>
     <button type="button" class="btn-text" data-action="split-cancel">分けるのをやめる</button>
   </div>`;
+}
+
+// AIが読んだ品目：経費にするものにチェック（私物が混ざったレシート）
+function itemsEditor(d) {
+  const items = d.items || [];
+  if (items.length < 2) return '';
+  const biz = items.reduce((t, it) => t + (it.use ? it.amount : 0), 0);
+  const priv = privateAmount({ splits: d.splits });
+  const none = !items.some((it) => it.use);
+  return `<section class="section">
+    <div class="section-head"><h2>品目</h2><span class="muted small">経費にするものにチェック</span></div>
+    <div class="card list item-list">
+      ${items.map((it, i) => `<label class="item-row"><input type="checkbox" data-item="${i}"${it.use ? ' checked' : ''}>
+        <span class="grow">${h(it.name)}${it.taxRate === '8' ? ' <span class="badge">8%</span>' : ''}</span><span class="item-amount">${yen(it.amount)}</span></label>`).join('')}
+      <div class="item-sum">${none
+        ? `<span class="warn-text">経費にする品目を選んでください</span>`
+        : `経費にする <b>${yen(d.splits.length ? d.amount - priv : d.amount)}</b>${priv ? `<span class="muted">／ 経費にしない ${yen(priv)}</span>` : ''}`}</div>
+    </div>
+    ${!none && biz !== d.amount && !priv ? `<p class="muted small">品目の合計（${yen(biz)}）と金額が違います。値引きや読み違いがないか確認してください。</p>` : ''}
+  </section>`;
+}
+
+// 品目のチェックから、経費にする分・しない分を作り直す
+function applyItemSplits(d) {
+  if (!d.items || d.items.length < 2) return;
+  const splits = splitsFromItems(d.items, d.items.map((it) => it.use), d.amount, d.category || 'misc');
+  d.splits = splits.length >= 2 ? splits : [];
+  d.itemSplit = d.splits.length >= 2;
 }
 
 function viewForm() {
@@ -360,6 +390,7 @@ function viewForm() {
 
   let message = '内容を入力してください';
   if (d.ocrError) message = `読み取りできませんでした（${h(d.ocrError)}）。手入力してください。`;
+  else if (fromOcr && d.readBy === 'ai') message = 'AIで読み取りました。<br>内容を確認して確定してください。';
   else if (fromOcr) message = anyLow ? '印の付いた項目は自信が低めです。<br>確認してから確定してください。' : '内容を確認して確定してください。';
   else if (!d.isNew) message = d.status === 'confirmed' ? '確定済みの領収書です。修正できます。' : '未確認の領収書です。確認して確定してください。';
 
@@ -369,6 +400,7 @@ function viewForm() {
       <button type="button" class="icon-btn plain" data-action="form-cancel" aria-label="戻る">${svg(ICON.back, 22, 2)}</button>
       <h1>${d.isNew ? (d.hasImage ? '読取結果の確認' : '手入力') : '領収書の詳細'}</h1>
     </header>
+    ${d.aiError ? `<div class="warn-box">${svg(ICON.alert, 18, 2)}<div><b>AIで読み取れませんでした</b><br>${h(d.aiError)}${d.ocrRaw || d.ocrError ? '<br>スマホの中の読み取りに切り替えました。' : ''}</div></div>` : ''}
 
     <div class="form-intro">
       ${d.imageUrl ? `<button type="button" class="thumb" data-action="open-image" aria-label="画像を拡大"><img src="${d.imageUrl}" alt=""></button>` : ''}
@@ -388,17 +420,19 @@ function viewForm() {
       ${field('インボイス登録番号', 'invoiceNo', `<span class="invoice-input"><input type="text" data-field="invoiceNo" value="${h(d.invoiceNo)}" placeholder="T＋13桁" autocapitalize="characters" autocomplete="off">${isValidInvoiceNo(d.invoiceNo) ? `<span class="ok-mark" aria-label="形式OK">${svg(ICON.check, 16, 2.6)}</span>` : ''}</span>`, 'high')}
     ${state.settings.invoiceRegistered === false ? '</details>' : '</div>'}
 
+    ${itemsEditor(d)}
+
     <section class="section">
       <div class="section-head"><h2>勘定科目</h2>${d.matched ? `<span class="muted">「${h(d.matched)}」から提案</span>` : ''}</div>
-      ${d.splits && d.splits.length ? '' : `<div class="chips">${cands.map((id) => `<button type="button" class="chip" data-action="pick-cat" data-value="${id}" aria-pressed="${d.category === id}">${h(categoryName(id))}${id === d.suggested ? '（おすすめ）' : ''}</button>`).join('')}</div>
+      ${d.splits && d.splits.length && !d.itemSplit ? '' : `<div class="chips">${cands.map((id) => `<button type="button" class="chip" data-action="pick-cat" data-value="${id}" aria-pressed="${d.category === id}">${h(categoryName(id))}${id === d.suggested ? '（おすすめ）' : ''}</button>`).join('')}</div>
       <select class="select-full" data-field="category" aria-label="その他の科目から選ぶ">
         <option value="">その他の科目から選ぶ</option>
         ${CATEGORIES.map((c) => `<option value="${c.id}"${d.category === c.id ? ' selected' : ''}>${h(c.name)}（${h(c.hint)}）</option>`).join('')}
       </select>`}
       ${d.category === 'misc' ? `<div class="warn-box">${svg(ICON.alert, 18, 2)}<div><b>雑費にする前に確認</b><br>ほかの科目（車両費・消耗品費・通信費など）に当てはまりませんか？雑費が多いと税務署から確認されやすくなります。</div></div>` : ''}
-      ${d.amount >= 100000 && !(d.splits && d.splits.length) ? `<div class="warn-box">${svg(ICON.alert, 18, 2)}<div><b>10万円以上の買い物です</b><br>車両やパソコンなどの長く使うものは、領収書ではなく<a href="#/assets">「固定資産」</a>に登録してください（減価償却で数年に分けて経費にします）。車検など、いくつかの科目が混ざった領収書は下の「科目ごとに分ける」を使ってください。</div></div>` : ''}
+      ${d.amount >= 100000 && !(d.splits && d.splits.length && !d.itemSplit) ? `<div class="warn-box">${svg(ICON.alert, 18, 2)}<div><b>10万円以上の買い物です</b><br>車両やパソコンなどの長く使うものは、領収書ではなく<a href="#/assets">「固定資産」</a>に登録してください（減価償却で数年に分けて経費にします）。車検など、いくつかの科目が混ざった領収書は下の「科目ごとに分ける」を使ってください。</div></div>` : ''}
       ${warningBox(d)}
-      ${splitEditor(d)}
+      ${d.itemSplit ? '' : splitEditor(d)}
     </section>
 
     <div class="card fields">
@@ -415,7 +449,8 @@ function viewForm() {
 
     ${d.isNew && d.hasImage ? `<details class="debug">
       <summary>読み取りの詳細（うまく読めないときの確認用）</summary>
-      ${d.debug ? `<p class="small muted">元の画像 ${h(d.debug.source)} ／ 紙の範囲 ${h(d.debug.paper)} ／ 読み取り用 ${h(d.debug.prepared)} ／ ${h(d.debug.seconds)}秒 ／ v${APP_VERSION}</p>
+      ${d.readBy === 'ai' ? `<p class="small muted">AI（${h(d.aiModel || '')}）で読み取り ／ ${h(d.debug && d.debug.seconds || '')}秒 ／ v${APP_VERSION}</p>` : ''}
+      ${d.debug && d.debug.image ? `<p class="small muted">元の画像 ${h(d.debug.source)} ／ 紙の範囲 ${h(d.debug.paper)} ／ 読み取り用 ${h(d.debug.prepared)} ／ ${h(d.debug.seconds)}秒 ／ v${APP_VERSION}</p>
       <img src="${d.debug.image}" alt="読み取り用に加工した画像">` : ''}
       <pre>${h(d.ocrRaw || '（文字を読み取れませんでした）')}</pre>
     </details>` : ''}
@@ -424,7 +459,7 @@ function viewForm() {
 
 /* ---------- 免責事項 ---------- */
 // 内容を変えたら TERMS_VERSION を上げる（利用者に改めて同意をお願いする）
-const TERMS_VERSION = 1;
+const TERMS_VERSION = 2;
 
 function termsList() {
   return `<ol>
@@ -434,6 +469,7 @@ function termsList() {
           <li><b>領収書の原本は保管してください。</b>確サポの画像は、法令で定められた領収書の保存の代わりにはなりません。紙の領収書は定められた期間、大切に保管してください。</li>
           <li><b>税制・様式の変更について。</b>税制や申告書の様式が変わった場合、アプリの対応が遅れたり、対応できなかったりすることがあります。</li>
           <li><b>アプリの変更・停止について。</b>提供者は、予告なくアプリの内容を変更し、または提供を停止・終了することがあります。読み取り用プログラムの配信元など、外部のサービスの障害により一部の機能が使えなくなることもあります。</li>
+          <li><b>AIでの読み取りについて。</b>設定で「AIで読み取る」をオンにした場合、領収書の画像はAnthropic社のサーバーに送られて読み取られ、同社の規約に従って扱われます。APIキーの管理と利用料金は利用者ご自身の責任となります。オンにしなければ、画像が外部に送られることはありません。</li>
           <li><b>損害について。</b>確サポの利用または利用できなかったことにより生じた損害（追徴課税・加算税・延滞税などを含みます）について、提供者は、提供者に故意または重大な過失がある場合を除き、責任を負いません。</li>
         </ol>`;
 }
@@ -454,7 +490,7 @@ function viewTerms() {
       ${termsList()}
     </section>
     <div class="card pad small">
-      <p class="muted">領収書の画像と内容はこのスマホの中で処理・保存され、外部には送信されません。</p>
+      <p class="muted">領収書の画像と内容はこのスマホの中で処理・保存され、外部には送信されません。設定で「AIで読み取る」をオンにした場合だけ、画像がAnthropic社に送られて読み取られます。</p>
     </div>
     <div class="form-actions">
       <button type="button" class="btn-primary" data-action="accept-terms">同意して始める</button>
@@ -464,6 +500,38 @@ function viewTerms() {
 }
 
 /* ---------- 設定 ---------- */
+// AIで読み取る（Claude API）の設定。APIキーはこのスマホの中だけに保存する（バックアップにも入れない）
+function aiSettings(s) {
+  const ai = s.ai || {};
+  return `<section class="section">
+      <h2>AIで読み取る</h2>
+      <div class="card pad">
+        <label class="toggle-row"><span class="grow"><b>AIで領収書を読み取る</b><span class="muted small">読み取りの精度が大きく上がります。品目ごとに経費にするか選べます。</span></span>
+          <input type="checkbox" data-ai="enabled"${ai.enabled ? ' checked' : ''}></label>
+        ${ai.enabled ? `
+        <label class="field"><span class="field-label">APIキー（Anthropic Consoleで作成）</span>
+          <input type="password" data-ai="key" value="${h(ai.key || '')}" placeholder="sk-ant-から始まる文字" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label class="field"><span class="field-label">AIのモデル</span>
+          <select data-ai="model">${AI_MODELS.map((m) => `<option value="${m.id}"${(ai.model || DEFAULT_MODEL) === m.id ? ' selected' : ''}>${h(m.label)}</option>`).join('')}</select></label>
+        ${ai.key ? `<p class="small ok-text">${svg(ICON.check, 14, 2.6)} 設定済み。次に撮る領収書からAIで読み取ります。</p>` : '<p class="small warn-text">APIキーを入れると使えるようになります。</p>'}` : ''}
+        <p class="muted small">オンにすると、撮った領収書の画像がAnthropic社（Claudeの提供元）のサーバーに送られて読み取られます。料金はAnthropic Consoleに入れたクレジットから引かれます（Haikuなら1枚 約0.1円）。APIキーはこのスマホの中だけに保存され、バックアップのファイルにも入りません。AIで読めなかったときは、スマホの中の読み取りに自動で切り替わります。</p>
+      </div>
+    </section>`;
+}
+
+async function onAiSetting(el) {
+  const key = el.dataset.ai;
+  const ai = { enabled: false, key: '', model: DEFAULT_MODEL, ...(state.settings.ai || {}) };
+  if (key === 'enabled') ai.enabled = el.checked;
+  else if (key === 'key') ai.key = el.value.trim();
+  else if (key === 'model') ai.model = el.value;
+  state.settings.ai = ai;
+  state.aiBlocked = false; // 設定を直したら、もう一度AIを試す
+  await db.saveSettings(state.settings);
+  toast('保存しました');
+  rerender();
+}
+
 function viewSettings() {
   const s = state.settings;
   return `<main class="screen">
@@ -522,6 +590,8 @@ function viewSettings() {
       </div>
     </section>
 
+    ${aiSettings(s)}
+
     <section class="section">
       <h2>入力をラクにする</h2>
       <div class="card list">
@@ -544,7 +614,7 @@ function viewSettings() {
       <h2>このアプリについて</h2>
       <div class="card pad small">
         <p>確サポ バージョン ${APP_VERSION}</p>
-        <p class="muted">領収書の画像と内容はこのスマホの中で処理・保存され、外部には送信されません（読み取り用のプログラムと日本語データのみ、初回にダウンロードします）。</p>
+        <p class="muted">領収書の画像と内容はこのスマホの中で処理・保存され、外部には送信されません（読み取り用のプログラムと日本語データのみ、初回にダウンロードします）。「AIで読み取る」をオンにした場合だけ、画像がAnthropic社に送られます。</p>
         <p class="muted">青色申告特別控除は65万円・10万円に対応しています。75万円控除（2027年分から）には対応していません。</p>
         <p class="muted">紙の領収書は捨てずに保管してください。申告内容の最終確認はご自身で行い、迷ったときは税務署の無料相談をご利用ください。</p>
       </div>
@@ -604,8 +674,57 @@ function baseDraft() {
     date: todayISO(), vendor: '', amount: 0, taxRate: 'unknown', taxAmount: null, invoiceNo: '',
     category: '', suggested: '', categoryConfidence: 0, candidates: suggestCategory('', '').candidates, matched: '',
     paymentMethod: 'cash', businessRatio: 100, ratioTouched: false, memo: '', status: 'unconfirmed',
-    ocrRaw: '', ocrError: '', conf: {}, createdAt: '', phone: '', splits: []
+    ocrRaw: '', ocrError: '', conf: {}, createdAt: '', phone: '', splits: [],
+    items: [], itemSplit: false, readBy: '', aiModel: '', aiError: ''
   };
+}
+
+// AIで読み取る（設定でオンのとき）。失敗したら null を返し、スマホの中の読み取りに切り替える
+async function readWithAi(img, d) {
+  if (!aiReady(state.settings) || state.aiBlocked) return false;
+  const started = Date.now();
+  try {
+    showOverlay('AIで読み取っています', 0.3);
+    const blob = await toJpeg(resize(img, 1568), 0.85);
+    const ai = state.settings.ai;
+    const r = await readReceiptWithAi(blob, { key: ai.key, model: ai.model || DEFAULT_MODEL });
+    const known = r.phone && state.settings.phoneMap[r.phone];
+    const vendor = known || r.vendor;
+    const text = [vendor, ...r.items.map((it) => it.name)].join('\n');
+    const sug = suggestCategory(text, vendor, state.settings.vendorMap);
+    // 前に自分で決めた科目（店の記録）があればそれを優先し、なければAIの提案を使う
+    const fromMap = state.settings.vendorMap[vendorKey(vendor)];
+    const category = fromMap || r.category || sug.top || '';
+    const candidates = [...sug.candidates];
+    if (category && !candidates.includes(category)) candidates.unshift(category);
+    Object.assign(d, {
+      date: r.date || todayISO(),
+      vendor,
+      amount: r.amount,
+      taxRate: r.taxRate,
+      taxAmount: r.taxAmount,
+      invoiceNo: r.invoiceNo,
+      conf: { date: r.date ? 'high' : 'none', vendor: vendor ? 'high' : 'none', amount: r.amount ? 'high' : 'none', taxAmount: 'high' },
+      category,
+      suggested: category,
+      categoryConfidence: category ? 0.9 : 0,
+      candidates: candidates.slice(0, 4),
+      matched: '',
+      businessRatio: category ? state.settings.ratios[category] ?? 100 : 100,
+      ocrRaw: text,
+      phone: r.phone,
+      items: r.items.map((it) => ({ ...it, use: true })),
+      readBy: 'ai',
+      aiModel: r.model,
+      debug: { seconds: ((Date.now() - started) / 1000).toFixed(1) }
+    });
+    return true;
+  } catch (e) {
+    d.aiError = e && e.message ? e.message : 'AIで読み取れませんでした';
+    // キーの間違い・残高不足などは、続けて撮った領収書でも同じなので、このあとはAIを使わない
+    if (e && e.fatal) state.aiBlocked = true;
+    return false;
+  }
 }
 
 async function buildDraft(file) {
@@ -615,6 +734,7 @@ async function buildDraft(file) {
   d.imageBlob = await toJpeg(resize(img, 1600), 0.8);
   d.imageUrl = URL.createObjectURL(d.imageBlob);
   d.hasImage = true;
+  if (await readWithAi(img, d)) return d;
   let text = '';
   const started = Date.now();
   try {
@@ -693,7 +813,8 @@ function handleFiles(fileList) {
 async function loadDraftFromReceipt(id) {
   const r = await db.getReceipt(id);
   if (!r) { state.draft = null; return; }
-  const d = { ...baseDraft(), ...r, isNew: false, hasImage: Boolean(r.imageId), conf: {}, ratioTouched: true, splits: (r.splits || []).map((x) => ({ ...x })) };
+  const d = { ...baseDraft(), ...r, isNew: false, hasImage: Boolean(r.imageId), conf: {}, ratioTouched: true, splits: (r.splits || []).map((x) => ({ ...x })), items: (r.items || []).map((x) => ({ ...x })) };
+  d.itemSplit = Boolean(r.itemSplit && d.splits.length);
   const sug = suggestCategory(r.ocrRaw || '', r.vendor, {});
   d.candidates = sug.candidates;
   d.suggested = '';
@@ -720,6 +841,7 @@ async function saveDraft(final) {
     if (!(d.amount > 0)) missing.push('金額');
     if (!d.category && !(d.splits && d.splits.length)) missing.push('勘定科目');
     if (missing.length) { toast(`${missing.join('・')}を入力してください`); return; }
+    if (d.items && d.items.length >= 2 && !d.items.some((it) => it.use)) { toast('経費にする品目を1つ以上選んでください'); return; }
     if (d.splits && d.splits.length && !splitsValid({ amount: d.amount, splits: d.splits })) { toast('分けた金額の合計を、領収書の金額に合わせてください'); return; }
     const w = deductibilityWarning(d.vendor, d.memo);
     if (w && !window.confirm(`${w.title}\n${w.body}\n\nそれでも経費として確定しますか？`)) return;
@@ -744,7 +866,9 @@ async function saveDraft(final) {
     paymentMethod: d.paymentMethod,
     businessRatio: Math.max(0, Math.min(100, Number(d.businessRatio))),
     memo: d.memo,
-    splits: d.splits && d.splits.length >= 2 ? d.splits.map((x) => ({ category: x.category, amount: Number(x.amount) || 0 })) : undefined,
+    splits: d.splits && d.splits.length >= 2 ? d.splits.map((x) => ({ category: x.category, amount: Number(x.amount) || 0, ...(x.taxRate ? { taxRate: x.taxRate } : {}) })) : undefined,
+    items: d.items && d.items.length ? d.items.map((x) => ({ name: x.name, amount: x.amount, taxRate: x.taxRate, use: Boolean(x.use) })) : undefined,
+    itemSplit: d.itemSplit || undefined,
     imageId,
     status: final ? 'confirmed' : 'unconfirmed',
     ocrRaw: d.ocrRaw,
@@ -752,10 +876,12 @@ async function saveDraft(final) {
     createdAt: d.createdAt || now,
     updatedAt: now
   };
-  if (record.splits) record.category = [...record.splits].sort((a, b) => b.amount - a.amount)[0].category;
+  if (record.splits) record.category = [...record.splits].filter((x) => x.category !== PRIVATE).sort((a, b) => b.amount - a.amount)[0].category;
   else delete record.splits;
+  if (!record.items) delete record.items;
+  if (!record.itemSplit) delete record.itemSplit;
   await db.putReceipt(record);
-  if (final && !record.splits && record.vendor && record.category) {
+  if (final && (!record.splits || d.itemSplit) && record.vendor && record.category) {
     state.settings.vendorMap[vendorKey(record.vendor)] = record.category;
     if (record.phone) state.settings.phoneMap[record.phone] = record.vendor;
     await db.saveSettings(state.settings);
@@ -778,6 +904,7 @@ function setCategory(id) {
   const d = state.draft;
   d.category = id;
   if (!d.ratioTouched && id) d.businessRatio = state.settings.ratios[id] ?? 100;
+  if (d.itemSplit) applyItemSplits(d);
   state.scrollTop = false;
   render();
 }
@@ -788,6 +915,7 @@ function onFieldInput(el) {
   const f = el.dataset.field;
   if (f === 'amount') {
     d.amount = toInt(el.value);
+    if (d.itemSplit) applyItemSplits(d);
   } else if (f === 'taxAmount') {
     d.taxAmount = el.value.trim() ? toInt(el.value) : null;
   } else if (f === 'businessRatio') {
@@ -816,6 +944,7 @@ const actions = {
   'split-start': () => {
     const d = state.draft;
     d.splits = [{ category: d.category || 'repair', amount: d.amount || 0 }, { category: 'taxes', amount: 0 }];
+    d.itemSplit = false;
     rerender();
   },
   'split-add': () => { state.draft.splits.push({ category: 'misc', amount: 0 }); rerender(); },
@@ -934,6 +1063,16 @@ function bindEvents() {
     if (el.dataset.mile) { await ex.onMileageInput(el); return; }
     if (el.dataset.splitAmount) { rerender(); return; }
     if (el.dataset.splitCat && state.draft) { state.draft.splits[Number(el.dataset.splitCat)].category = el.value; return; }
+    if (el.dataset.item && state.draft) {
+      const d = state.draft;
+      d.items[Number(el.dataset.item)].use = el.checked;
+      // 手で分けていたときは、品目のチェックで作り直す
+      d.itemSplit = true;
+      applyItemSplits(d);
+      rerender();
+      return;
+    }
+    if (el.dataset.ai) { await onAiSetting(el); return; }
     if (el.dataset.ded) { p2.onDedInput(el); rerender(); return; }
     if (el.dataset.dmemo) { await p4.onMemoInput(el); return; }
     if (el.dataset.field === 'category') onFieldInput(el);
